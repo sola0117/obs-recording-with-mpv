@@ -49,8 +49,10 @@ function obs.obs_frontend_get_last_recording()
 end
 
 function obs.obs_data_get_int(settings, key) return settings[key] end
-function obs.obs_data_get_string(settings, key) return settings[key] end
+function obs.obs_data_get_string(settings, key) return settings[key] or "" end
 function obs.obs_data_get_bool(settings, key) return settings[key] end
+function obs.obs_data_set_string(settings, key, value) settings[key] = value end
+function obs.obs_data_unset_user_value(settings, key) settings[key] = nil end
 
 -- script_defaults/script_properties用の最小スタブ
 function obs.obs_data_set_default_int() end
@@ -58,9 +60,11 @@ function obs.obs_data_set_default_string() end
 function obs.obs_data_set_default_bool() end
 function obs.obs_properties_create() return {} end
 function obs.obs_properties_add_int() end
-function obs.obs_properties_add_path() end
+function obs.obs_properties_add_path(props, key) props[key] = "path"; return key end
 function obs.obs_properties_add_bool() end
-function obs.obs_properties_add_text() end
+function obs.obs_properties_add_text(props, key) props[key] = "text" end
+local modified_callbacks = {}
+function obs.obs_property_set_modified_callback(prop, callback) modified_callbacks[prop] = callback end
 
 _G.obslua = obs
 
@@ -105,6 +109,7 @@ local current_time = 1000
 local connect_available = true
 local launched = false
 local launch_arguments
+local platform = "windows"
 
 local function new_pipe()
     local pipe = { writes = {}, chunks = {}, closed = false }
@@ -123,6 +128,18 @@ local function new_pipe()
 end
 
 package.loaded.mpv_control = {
+    platform = function() return platform end,
+    default_ipc_endpoint = function() return "\\\\.\\pipe\\mpvsocket" end,
+    normalize_ipc_endpoint = function(value)
+        if value:sub(1, 9) == "\\\\.\\pipe\\" then return value end
+        return "\\\\.\\pipe\\" .. value
+    end,
+    executable_filter = function() return "Executable files (*.exe)" end,
+    normalize_executable_path = function(value) return value end,
+    paths_equal = function(expected, actual)
+        return expected:gsub("/", "\\"):lower() == actual:gsub("/", "\\"):lower()
+    end,
+    reap_processes = function() return false end,
     is_supported = function() return true end,
     file_exists = function(path) return files[path] == true end,
     move_file = function(source, destination)
@@ -148,6 +165,14 @@ package.loaded.mpv_control = {
 
 dofile("open-recording-with-mpv.lua")
 
+local windows_properties = script_properties()
+assert_equal(windows_properties.mpv_executable, "path", "Windows should use a file picker")
+assert_equal(windows_properties.mpv_executable_browse, nil, "Windows should only show one path field")
+platform = "macos"
+local mac_properties = script_properties()
+assert_equal(mac_properties.mpv_executable, "text", "macOS should accept direct path entry")
+assert_equal(mac_properties.mpv_executable_browse, "path", "macOS should offer a file picker")
+
 local settings = {
     server_port = 4050,
     mpv_executable = "C:\\Tools\\mpv.exe",
@@ -158,6 +183,17 @@ local settings = {
     enabled = true,
 }
 
+settings.mpv_executable_browse = "/Applications/mpv.app"
+script_update(settings)
+assert(modified_callbacks.mpv_executable_browse(), "the text field should refresh after browsing")
+assert_equal(settings.mpv_executable, "/Applications/mpv.app", "the selected path should populate the text field")
+assert_equal(settings.mpv_executable_browse, nil, "the file picker must not override later edits")
+settings.mpv_executable = "/opt/local/bin/mpv"
+script_update(settings)
+assert_equal(settings.mpv_executable, "/opt/local/bin/mpv", "the path should remain editable after browsing")
+
+platform = "windows"
+settings.mpv_executable = "C:\\Tools\\mpv.exe"
 script_update(settings)
 script_load(settings)
 
@@ -276,11 +312,22 @@ pipe.chunks[#pipe.chunks + 1] = table.concat({
     '{"request_id":4,"error":"success"}',
     '{"request_id":5,"error":"success"}',
     '{"data":"C:\\\\new folder\\\\新規 (3).mkv","request_id":20,"error":"success"}',
-    '{"request_id":31,"error":"success"}',
+    '{"request_id":31,"error":"error running command"}',
     '{"request_id":32,"error":"success"}',
     '{"data":true,"request_id":33,"error":"success"}',
     '{"data":"C:\\\\new folder\\\\新規 (3).mkv","request_id":34,"error":"success"}',
 }, "\n") .. "\n"
+playback_timer()
+assert(not pipe.closed, "an early seek failure must not abort playback setup")
+local writes_before_retry = #pipe.writes
+current_time = 5550
+playback_timer()
+assert_equal(#pipe.writes, writes_before_retry, "seek retry should wait until the retry interval")
+current_time = 5700
+playback_timer()
+assert_equal(#pipe.writes, writes_before_retry + 1, "seek should be retried once")
+assert(pipe.writes[#pipe.writes]:find('"seek",0,"absolute+exact"', 1, true), "retry must seek to the first frame")
+pipe.chunks[#pipe.chunks + 1] = '{"request_id":31,"error":"success"}\n'
 playback_timer()
 assert(pipe.closed, "new mpv IPC connection should close after verification")
 

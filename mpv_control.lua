@@ -1,4 +1,4 @@
--- Windows向けmpvプロセス起動・名前付きパイプ通信ヘルパー。
+-- Windows/macOS向けmpvプロセス起動・JSON IPC通信ヘルパー。
 -- OBS同梱のLuaJIT FFIだけを使用し、外部ランタイムを必要としない。
 
 local ffi = require("ffi")
@@ -7,6 +7,55 @@ local bit = require("bit")
 local M = {}
 
 local is_windows = ffi.os == "Windows"
+local is_macos = ffi.os == "OSX"
+
+function M.platform()
+    if is_windows then return "windows" end
+    if is_macos then return "macos" end
+    return "unsupported"
+end
+
+function M.default_ipc_endpoint()
+    if is_windows then return "\\\\.\\pipe\\mpvsocket" end
+    if is_macos then return "/tmp/mpvsocket" end
+    return ""
+end
+
+function M.normalize_ipc_endpoint(value)
+    value = tostring(value or "")
+    if value == "" then return M.default_ipc_endpoint() end
+    if is_windows and value:sub(1, 9):lower() ~= "\\\\.\\pipe\\" then
+        return "\\\\.\\pipe\\" .. value
+    end
+    return value
+end
+
+function M.executable_filter()
+    if is_windows then return "mpv executable (mpv.exe);;Executable files (*.exe)" end
+    return "mpv executable (*)"
+end
+
+function M.normalize_executable_path(value)
+    value = tostring(value or "")
+    if is_macos and value:match("%.app/?$") then
+        return value:gsub("/$", "") .. "/Contents/MacOS/mpv"
+    end
+    return value
+end
+
+function M.paths_equal(expected, actual)
+    expected = tostring(expected)
+    actual = tostring(actual)
+    if is_windows then
+        expected = expected:gsub("/", "\\"):lower()
+        actual = actual:gsub("/", "\\"):lower()
+    end
+    return expected == actual
+end
+
+function M.reap_processes()
+    return false
+end
 
 local function windows_quote_arg(value)
     value = tostring(value)
@@ -38,6 +87,219 @@ local function windows_quote_arg(value)
 end
 
 M.windows_quote_arg = windows_quote_arg
+
+if is_macos then
+    ffi.cdef([[
+    struct ORWM_sockaddr_un {
+        unsigned char sun_len;
+        unsigned char sun_family;
+        char sun_path[104];
+    };
+
+    struct ORWM_mach_timebase_info {
+        uint32_t numer;
+        uint32_t denom;
+    };
+
+    int access(const char *path, int mode);
+    int renamex_np(const char *old_path, const char *new_path, unsigned int flags);
+    char *strerror(int errnum);
+    uint64_t mach_absolute_time(void);
+    int mach_timebase_info(struct ORWM_mach_timebase_info *info);
+
+    int posix_spawn(int *pid, const char *path, const void *file_actions,
+                    const void *attrp, char *const *argv, char *const *envp);
+    char ***_NSGetEnviron(void);
+    int waitpid(int pid, int *status, int options);
+
+    int socket(int domain, int type, int protocol);
+    int connect(int socket, const void *address, unsigned int address_len);
+    long send(int socket, const void *buffer, size_t length, int flags);
+    long recv(int socket, void *buffer, size_t length, int flags);
+    int setsockopt(int socket, int level, int option_name,
+                   const void *option_value, unsigned int option_len);
+    int fcntl(int fd, int cmd, ...);
+    int close(int fd);
+    ]])
+
+    local C = ffi.C
+    local AF_UNIX = 1
+    local SOCK_STREAM = 1
+    local SOL_SOCKET = 0xffff
+    local SO_NOSIGPIPE = 0x1022
+    local F_GETFL = 3
+    local F_SETFL = 4
+    local O_NONBLOCK = 0x00000004
+    local EAGAIN = 35
+    local WNOHANG = 1
+    local RENAME_EXCL = 0x00000004
+    local children = {}
+
+    local timebase = ffi.new("struct ORWM_mach_timebase_info")
+    if C.mach_timebase_info(timebase) ~= 0 or timebase.denom == 0 then
+        timebase.numer = 1
+        timebase.denom = 1
+    end
+
+    local function error_text(code)
+        local message = C.strerror(code)
+        return message ~= nil and ffi.string(message) or tostring(code)
+    end
+
+    function M.is_supported()
+        return true
+    end
+
+    function M.file_exists(path)
+        return C.access(tostring(path), 0) == 0
+    end
+
+    function M.move_file(source, destination)
+        if C.renamex_np(tostring(source), tostring(destination), RENAME_EXCL) ~= 0 then
+            local code = ffi.errno()
+            return false, string.format("%s (errno=%d)", error_text(code), code)
+        end
+        return true
+    end
+
+    -- macOSのNSScreen.screens順とCoreGraphicsの列挙順は同一保証がないため、
+    -- 独自の事前検証は行わずmpvの--fs-screenへ番号をそのまま渡す。
+    function M.monitor_count()
+        return nil
+    end
+
+    function M.now_ms()
+        return tonumber(C.mach_absolute_time())
+            * tonumber(timebase.numer)
+            / tonumber(timebase.denom)
+            / 1000000
+    end
+
+    function M.launch(executable, arguments)
+        local values = { tostring(executable) }
+        for _, argument in ipairs(arguments) do
+            values[#values + 1] = tostring(argument)
+        end
+
+        local storage = {}
+        local argv = ffi.new("char *[?]", #values + 1)
+        for i, value in ipairs(values) do
+            local buffer = ffi.new("char[?]", #value + 1)
+            ffi.copy(buffer, value, #value)
+            storage[i] = buffer
+            argv[i - 1] = buffer
+        end
+        argv[#values] = nil
+
+        local pid = ffi.new("int[1]")
+        local environ = C._NSGetEnviron()[0]
+        local result = C.posix_spawn(pid, values[1], nil, nil, argv, environ)
+        if result ~= 0 then
+            return false, string.format("%s (errno=%d)", error_text(result), result)
+        end
+
+        local process_id = tonumber(pid[0])
+        children[process_id] = true
+        return true, process_id
+    end
+
+    function M.reap_processes()
+        local status = ffi.new("int[1]")
+        for pid in pairs(children) do
+            local result = C.waitpid(pid, status, WNOHANG)
+            if result == pid or result < 0 then
+                children[pid] = nil
+            end
+        end
+        return next(children) ~= nil
+    end
+
+    local SocketClient = {}
+    SocketClient.__index = SocketClient
+
+    function SocketClient:write_line(line)
+        if not self.fd then return false, "socket closed" end
+        local data = tostring(line) .. "\n"
+        local offset = 0
+        while offset < #data do
+            local ptr = ffi.cast("const unsigned char *", data) + offset
+            local written = C.send(self.fd, ptr, #data - offset, 0)
+            if written < 0 then
+                local code = ffi.errno()
+                return false, string.format("%s (errno=%d)", error_text(code), code)
+            end
+            if written == 0 then return false, "zero-byte write" end
+            offset = offset + tonumber(written)
+        end
+        return true
+    end
+
+    function SocketClient:read_available()
+        if not self.fd then return nil, "socket closed" end
+        local buffer = ffi.new("unsigned char[65536]")
+        local bytes_read = C.recv(self.fd, buffer, 65536, 0)
+        if bytes_read > 0 then
+            return ffi.string(buffer, tonumber(bytes_read))
+        elseif bytes_read == 0 then
+            return nil, "socket closed"
+        end
+
+        local code = ffi.errno()
+        if code == EAGAIN then return "" end
+        return nil, string.format("%s (errno=%d)", error_text(code), code)
+    end
+
+    function SocketClient:close()
+        if self.fd then
+            C.close(self.fd)
+            self.fd = nil
+        end
+    end
+
+    function M.connect(socket_path)
+        socket_path = tostring(socket_path)
+        if #socket_path >= 104 then
+            return nil, "Unix socket path is too long"
+        end
+
+        local fd = C.socket(AF_UNIX, SOCK_STREAM, 0)
+        if fd < 0 then
+            local code = ffi.errno()
+            return nil, string.format("%s (errno=%d)", error_text(code), code)
+        end
+
+        local one = ffi.new("int[1]", 1)
+        if C.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, one, ffi.sizeof(one)) ~= 0 then
+            local code = ffi.errno()
+            C.close(fd)
+            return nil, string.format("%s (errno=%d)", error_text(code), code)
+        end
+
+        local address = ffi.new("struct ORWM_sockaddr_un")
+        address.sun_len = 2 + #socket_path
+        address.sun_family = AF_UNIX
+        ffi.copy(address.sun_path, socket_path, #socket_path)
+
+        if C.connect(fd, address, address.sun_len) ~= 0 then
+            local code = ffi.errno()
+            C.close(fd)
+            return nil, string.format("%s (errno=%d)", error_text(code), code)
+        end
+
+        local flags = C.fcntl(fd, F_GETFL, 0)
+        -- LuaJIT FFIでは可変長引数に渡すLua数値はdoubleになる。
+        local nonblocking_flags = ffi.cast("int", bit.bor(flags, O_NONBLOCK))
+        if flags < 0 or C.fcntl(fd, F_SETFL, nonblocking_flags) ~= 0 then
+            local code = ffi.errno()
+            C.close(fd)
+            return nil, string.format("%s (errno=%d)", error_text(code), code)
+        end
+
+        return setmetatable({ fd = fd }, SocketClient)
+    end
+
+    return M
+end
 
 if not is_windows then
     function M.is_supported() return false end
