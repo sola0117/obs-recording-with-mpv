@@ -65,6 +65,7 @@ int listen(int socket, int backlog);
 int accept(int socket, void *address, unsigned int *address_len);
 int unlink(const char *path);
 int usleep(unsigned int microseconds);
+int _NSGetExecutablePath(char *buffer, uint32_t *size);
 ]])
 
 local C = ffi.C
@@ -112,6 +113,35 @@ assert_equal(
 local reply = '{"data":true,"error":"success"}\n'
 assert(C.send(accepted_fd, reply, #reply, 0) == #reply, "server reply failed")
 assert_equal(client:read_available(), reply, "IPC reply differs")
+
+-- 待ち受け中に別プロセスを起動しても、OBS側のソケットは子に渡らない。
+local interpreter = ffi.new("char[4096]")
+local interpreter_size = ffi.new("uint32_t[1]", ffi.sizeof(interpreter))
+assert_equal(C._NSGetExecutablePath(interpreter, interpreter_size), 0)
+local check_descriptors = string.format([[
+    local ffi = require("ffi")
+    ffi.cdef("int fcntl(int fd, int cmd, ...);")
+    for _, fd in ipairs({ %d, %d }) do
+        assert(ffi.C.fcntl(fd, 1) == -1 and ffi.errno() == 9, "socket inherited: " .. fd)
+    end
+]], server_fd, accepted_fd)
+local isolated, isolated_pid = mpv_control.launch(ffi.string(interpreter), { "-e", check_descriptors })
+assert(isolated, tostring(isolated_pid))
+local status = ffi.new("int[1]")
+local waited
+for _ = 1, 100 do
+    waited = C.waitpid(isolated_pid, status, 1) -- WNOHANG
+    if waited ~= 0 then break end
+    C.usleep(10000)
+end
+assert_equal(waited, isolated_pid, "descriptor check did not exit")
+assert_equal(status[0], 0, "spawned process inherited a socket")
+assert(not mpv_control.reap_processes(), "the exited child must not remain tracked")
+local second_client = assert(mpv_control.connect(socket_path))
+local second_fd = C.accept(server_fd, nil, nil)
+assert(second_fd >= 0, "the parent must still accept connections")
+second_client:close()
+C.close(second_fd)
 
 client:close()
 C.close(accepted_fd)

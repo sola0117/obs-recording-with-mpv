@@ -107,8 +107,14 @@ if is_macos then
     uint64_t mach_absolute_time(void);
     int mach_timebase_info(struct ORWM_mach_timebase_info *info);
 
-    int posix_spawn(int *pid, const char *path, const void *file_actions,
-                    const void *attrp, char *const *argv, char *const *envp);
+    int posix_spawnattr_init(void **attr);
+    int posix_spawnattr_setflags(void **attr, short flags);
+    int posix_spawnattr_destroy(void **attr);
+    int posix_spawn_file_actions_init(void **actions);
+    int posix_spawn_file_actions_addinherit_np(void **actions, int fd);
+    int posix_spawn_file_actions_destroy(void **actions);
+    int posix_spawn(int *pid, const char *path, void *const *file_actions,
+                    void *const *attrp, char *const *argv, char *const *envp);
     char ***_NSGetEnviron(void);
     int waitpid(int pid, int *status, int options);
 
@@ -127,12 +133,14 @@ if is_macos then
     local SOCK_STREAM = 1
     local SOL_SOCKET = 0xffff
     local SO_NOSIGPIPE = 0x1022
+    local F_GETFD = 1
     local F_GETFL = 3
     local F_SETFL = 4
     local O_NONBLOCK = 0x00000004
     local EAGAIN = 35
     local WNOHANG = 1
     local RENAME_EXCL = 0x00000004
+    local POSIX_SPAWN_CLOEXEC_DEFAULT = 0x4000
     local children = {}
 
     local timebase = ffi.new("struct ORWM_mach_timebase_info")
@@ -144,6 +152,33 @@ if is_macos then
     local function error_text(code)
         local message = C.strerror(code)
         return message ~= nil and ffi.string(message) or tostring(code)
+    end
+
+    local function configure_spawn()
+        local attr = ffi.new("void *[1]")
+        local result = C.posix_spawnattr_init(attr)
+        if result ~= 0 then return nil, result end
+
+        result = C.posix_spawnattr_setflags(attr, POSIX_SPAWN_CLOEXEC_DEFAULT)
+        local actions = ffi.new("void *[1]")
+        if result == 0 then
+            result = C.posix_spawn_file_actions_init(actions)
+        end
+
+        if result == 0 then
+            -- OBSの待ち受けソケットを引き継がず、開いている標準入出力だけを明示的に残す。
+            for fd = 0, 2 do
+                if C.fcntl(fd, F_GETFD) >= 0 then
+                    result = C.posix_spawn_file_actions_addinherit_np(actions, fd)
+                    if result ~= 0 then break end
+                end
+            end
+            if result == 0 then return attr, actions end
+            C.posix_spawn_file_actions_destroy(actions)
+        end
+
+        C.posix_spawnattr_destroy(attr)
+        return nil, result
     end
 
     function M.is_supported()
@@ -176,6 +211,11 @@ if is_macos then
     end
 
     function M.launch(executable, arguments)
+        local attr, actions = configure_spawn()
+        if not attr then
+            return false, string.format("posix_spawn の設定に失敗: %s (errno=%d)", error_text(actions), actions)
+        end
+
         local values = { tostring(executable) }
         for _, argument in ipairs(arguments) do
             values[#values + 1] = tostring(argument)
@@ -193,7 +233,9 @@ if is_macos then
 
         local pid = ffi.new("int[1]")
         local environ = C._NSGetEnviron()[0]
-        local result = C.posix_spawn(pid, values[1], nil, nil, argv, environ)
+        local result = C.posix_spawn(pid, values[1], actions, attr, argv, environ)
+        C.posix_spawn_file_actions_destroy(actions)
+        C.posix_spawnattr_destroy(attr)
         if result ~= 0 then
             return false, string.format("%s (errno=%d)", error_text(result), result)
         end
