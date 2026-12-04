@@ -7,16 +7,16 @@ obs = obslua
 local mpv_control = require("mpv_control")
 
 -- スクリプト設定のデフォルト値
-local mpv_executable  = ""                        -- mpv.exeのフルパス
-local playback_monitor = 0                        -- mpvのモニター番号（0始まり）
-local auto_playback   = true                      -- 録画終了後の自動プレイバック
-local ipc_pipe        = "\\\\.\\pipe\\mpvsocket" -- mpv JSON IPCの名前付きパイプ
-local delay_ms        = 2000                      -- 録画停止から後処理までの遅延（ミリ秒）
-local enabled         = true                      -- スクリプトの有効/無効トグル
-local preset_filename = ""                        -- 録画ファイルのリネーム先ファイル名（拡張子なし、空欄でスキップ）
-local take_number     = 1                         -- テイク番号（録画終了ごとに自動インクリメント）
-local state_ver       = 0                         -- 状態変化を通知するバージョン番号
-local server_port     = 4050                      -- ブラウザドック連携用ローカルHTTPサーバーのポート番号
+local mpv_executable   = ""                               -- mpv実行ファイルのフルパス
+local playback_monitor = 0                                -- mpvのモニター番号（0始まり）
+local auto_playback    = true                             -- 録画終了後の自動プレイバック
+local ipc_pipe         = mpv_control.default_ipc_endpoint() -- JSON IPCのパイプ／ソケット
+local delay_ms         = 2000                             -- 録画停止から後処理までの遅延（ミリ秒）
+local enabled          = true                             -- スクリプトの有効/無効トグル
+local preset_filename  = ""                               -- 録画ファイルのリネーム先ファイル名（拡張子なし、空欄でスキップ）
+local take_number      = 1                                -- テイク番号（録画終了ごとに自動インクリメント）
+local state_ver        = 0                                -- 状態変化を通知するバージョン番号
+local server_port      = 4050                             -- ブラウザドック連携用ローカルHTTPサーバーのポート番号
 
 -- HTTPサーバー状態
 local http_server     = nil
@@ -113,14 +113,7 @@ local function json_unescape(value)
 end
 
 local function normalize_pipe_name(value)
-    value = tostring(value or "")
-    if value == "" then return "\\\\.\\pipe\\mpvsocket" end
-    if value:sub(1, 9):lower() == "\\\\.\\pipe\\" then return value end
-    return "\\\\.\\pipe\\" .. value
-end
-
-local function normalized_windows_path(value)
-    return tostring(value):gsub("/", "\\"):lower()
+    return mpv_control.normalize_ipc_endpoint(value)
 end
 
 -- ---------------------------------------------------------------
@@ -384,11 +377,10 @@ local function rename_recording(orig_path, new_name)
         return orig_path, false
     end
 
-    -- MoveFileWを使い、日本語を含むパスでもANSIコードページに依存しない。
-    -- MoveFileWは既存ファイルを上書きしないため、存在確認との競合時も安全に失敗する。
+    -- OSネイティブの上書き禁止リネームを使い、存在確認との競合時も安全に失敗する。
     local ok, err = mpv_control.move_file(orig_path, dest)
     if not ok then
-        warn("リネームに失敗しました (Windows error=" .. tostring(err) .. "): " .. orig_path)
+        warn("リネームに失敗しました (error=" .. tostring(err) .. "): " .. orig_path)
         return orig_path, false
     end
 
@@ -404,10 +396,27 @@ local IPC_POLL_MS = 50
 local IPC_PROBE_MS = 300
 local IPC_STARTUP_TIMEOUT_MS = 8000
 local IPC_LOAD_TIMEOUT_MS = 15000
+local IPC_SEEK_RETRY_MS = 250
 
 local playback_job = nil
 local playback_timer_running = false
 local playback_tick
+local process_reaper_running = false
+local reap_processes
+
+reap_processes = function()
+    if not mpv_control.reap_processes() then
+        obs.timer_remove(reap_processes)
+        process_reaper_running = false
+    end
+end
+
+local function start_process_reaper()
+    if not process_reaper_running and mpv_control.reap_processes() then
+        obs.timer_add(reap_processes, 1000)
+        process_reaper_running = true
+    end
+end
 
 local function stop_playback_timer()
     if playback_timer_running then
@@ -454,7 +463,7 @@ local function send_ipc(job, command, request_id)
 end
 
 local function path_matches(expected, actual)
-    return normalized_windows_path(expected) == normalized_windows_path(actual)
+    return mpv_control.paths_equal(expected, actual)
 end
 
 local function parse_json_string_data(line)
@@ -481,9 +490,7 @@ local function verify_loaded_file(job)
     job.pause_set_ok = false
     job.pause_verified = false
     job.path_verified = false
-    job.playback_restart_seen = false
-
-    -- file-loaded後に先頭へ正確にシークし、一時停止状態を応答で確認する。
+    -- 読み込み後に先頭へ正確にシークし、一時停止状態を応答で確認する。
     if not send_ipc(job, '["seek",0,"absolute+exact"]', 31) then return end
     if not send_ipc(job, '["set_property","pause",true]', 32) then return end
     if not send_ipc(job, '["get_property","pause"]', 33) then return end
@@ -522,11 +529,11 @@ end
 
 local function launch_new_mpv(job)
     if mpv_executable == "" then
-        fail_playback("mpv.exeのパスが設定されていません。スクリプト設定を確認してください。")
+        fail_playback("mpv実行ファイルのパスが設定されていません。スクリプト設定を確認してください。")
         return
     end
     if not mpv_control.file_exists(mpv_executable) then
-        fail_playback("mpv.exeが見つかりません: " .. mpv_executable)
+        fail_playback("mpv実行ファイルが見つかりません: " .. mpv_executable)
         return
     end
 
@@ -540,12 +547,17 @@ local function launch_new_mpv(job)
         "--",
         job.path,
     }
+    if mpv_control.platform() == "macos" then
+        -- macOSのネイティブ全画面では、fullscreen=trueでもウィンドウサイズのまま残る場合がある。
+        table.insert(arguments, 2, "--native-fs=no")
+    end
     local ok, result = mpv_control.launch(mpv_executable, arguments)
     if not ok then
-        fail_playback("mpvを起動できませんでした (Windows error=" .. tostring(result) .. ")")
+        fail_playback("mpvを起動できませんでした (error=" .. tostring(result) .. ")")
         return
     end
 
+    start_process_reaper()
     log(string.format("mpvを直接起動しました (pid=%s): %s", tostring(result), job.path))
     job.phase = "waiting-startup"
     job.deadline = mpv_control.now_ms() + IPC_STARTUP_TIMEOUT_MS
@@ -558,10 +570,6 @@ local function handle_ipc_line(job, line)
         if job.phase == "waiting-file-loaded" or job.phase == "waiting-new-file" then
             verify_loaded_file(job)
         end
-        return
-    elseif event == "playback-restart" and job.phase == "verifying" then
-        job.playback_restart_seen = true
-        check_playback_verified(job)
         return
     elseif event == "shutdown" then
         fail_playback("プレイバック準備中にmpvが終了しました")
@@ -579,6 +587,12 @@ local function handle_ipc_line(job, line)
                 verify_loaded_file(job)
             end
         end
+        return
+    end
+
+    -- pathは再生準備の完了前にも取得でき、直後のシークが失敗することがある。
+    if request_id == 31 and job.phase == "verifying" and ipc_error == "error running command" then
+        job.next_seek = mpv_control.now_ms() + IPC_SEEK_RETRY_MS
         return
     end
 
@@ -638,6 +652,10 @@ playback_tick = function()
 
     local now = mpv_control.now_ms()
     if now > job.deadline then
+        if job.phase == "verifying" and not job.seek_ok then
+            fail_playback("mpvで録画の先頭にシークできませんでした（応答待ちがタイムアウト）")
+            return
+        end
         fail_playback("mpv IPCの応答がタイムアウトしました (phase=" .. job.phase .. ")")
         return
     end
@@ -665,13 +683,17 @@ playback_tick = function()
         end
         read_ipc(job)
     else
+        if job.next_seek and now >= job.next_seek then
+            job.next_seek = nil
+            if not send_ipc(job, '["seek",0,"absolute+exact"]', 31) then return end
+        end
         read_ipc(job)
     end
 end
 
 local function begin_playback(video_path)
     if not mpv_control.is_supported() then
-        warn("mpv直接起動はWindows版OBSでのみ利用できます")
+        warn("mpv直接起動はWindows版またはmacOS版OBSでのみ利用できます")
         return
     end
     if not mpv_control.file_exists(video_path) then
@@ -680,7 +702,7 @@ local function begin_playback(video_path)
     end
 
     local monitor_count = mpv_control.monitor_count()
-    if playback_monitor < 0 or playback_monitor >= monitor_count then
+    if monitor_count and (playback_monitor < 0 or playback_monitor >= monitor_count) then
         warn(string.format(
             "指定されたmpvモニター番号 %d は利用できません（検出数: %d）。mpvはプライマリモニターへフォールバックします。",
             playback_monitor,
@@ -797,14 +819,33 @@ function script_properties()
         1      -- ステップ
     )
 
-    obs.obs_properties_add_path(
-        props,
-        "mpv_executable",
-        "MPV Executable Path (mpv.exe)",
-        obs.OBS_PATH_FILE,
-        "mpv executable (mpv.exe);;Executable files (*.exe)",
-        nil
-    )
+    if mpv_control.platform() == "macos" then
+        obs.obs_properties_add_text(
+            props,
+            "mpv_executable",
+            "MPV Executable Path",
+            obs.OBS_TEXT_DEFAULT
+        )
+        local picker = obs.obs_properties_add_path(
+            props,
+            "mpv_executable_browse",
+            "MPV Executable Path (Browse)",
+            obs.OBS_PATH_FILE,
+            mpv_control.executable_filter(),
+            "/Applications"
+        )
+        -- script_updateで選択結果を取り込んだ後、表示を更新する。
+        obs.obs_property_set_modified_callback(picker, function() return true end)
+    else
+        obs.obs_properties_add_path(
+            props,
+            "mpv_executable",
+            "MPV Executable Path",
+            obs.OBS_PATH_FILE,
+            mpv_control.executable_filter(),
+            nil
+        )
+    end
 
     obs.obs_properties_add_int(
         props,
@@ -824,7 +865,7 @@ function script_properties()
     obs.obs_properties_add_text(
         props,
         "ipc_pipe",
-        "IPC Pipe",
+        "IPC Pipe / Socket",
         obs.OBS_TEXT_DEFAULT
     )
 
@@ -851,14 +892,23 @@ function script_defaults(settings)
     obs.obs_data_set_default_string(settings, "mpv_executable",   "")
     obs.obs_data_set_default_int   (settings, "playback_monitor", 0)
     obs.obs_data_set_default_bool  (settings, "auto_playback",    true)
-    obs.obs_data_set_default_string(settings, "ipc_pipe",         "\\\\.\\pipe\\mpvsocket")
+    obs.obs_data_set_default_string(settings, "ipc_pipe",         mpv_control.default_ipc_endpoint())
     obs.obs_data_set_default_int   (settings, "delay_ms",         2000)
     obs.obs_data_set_default_bool  (settings, "enabled",          true)
 end
 
 function script_update(settings)
     local new_port  = obs.obs_data_get_int   (settings, "server_port")
-    mpv_executable  = obs.obs_data_get_string(settings, "mpv_executable")
+    local executable_path = obs.obs_data_get_string(settings, "mpv_executable")
+    if mpv_control.platform() == "macos" then
+        local selected_path = obs.obs_data_get_string(settings, "mpv_executable_browse")
+        if selected_path ~= "" then
+            executable_path = selected_path
+            obs.obs_data_set_string(settings, "mpv_executable", executable_path)
+            obs.obs_data_unset_user_value(settings, "mpv_executable_browse")
+        end
+    end
+    mpv_executable = mpv_control.normalize_executable_path(executable_path)
     playback_monitor = obs.obs_data_get_int  (settings, "playback_monitor")
     auto_playback   = obs.obs_data_get_bool  (settings, "auto_playback")
     ipc_pipe        = normalize_pipe_name(obs.obs_data_get_string(settings, "ipc_pipe"))
@@ -898,7 +948,7 @@ function script_description()
 カスタムブラウザドックに http://127.0.0.1:4050/ を登録すると、
 録画前にファイル名とテイク番号を設定できます。<br><br>
 <b>Playback Monitor:</b><br>
-mpvが使用する0始まりのモニター番号です。Windows設定画面の表示番号とは一致しない場合があります。<br><br>
+mpvが使用する0始まりのモニター番号です。OSの設定画面に表示される番号とは一致しない場合があります。<br><br>
 <b>起動遅延について:</b><br>
 録画後にリマックスやファイル名変更が行われる場合、
 その処理が完了するまでの時間をミリ秒で設定してください。<br><br>
@@ -912,11 +962,14 @@ end
 function script_load(settings)
     obs.obs_frontend_add_event_callback(on_obs_frontend_event)
     start_server()
+    start_process_reaper()
     log("open_recording_with_mpv.lua を読み込みました")
 end
 
 function script_unload()
     obs.timer_remove(on_timer)
+    obs.timer_remove(reap_processes)
+    process_reaper_running = false
     stop_playback_timer()
     close_playback_pipe(playback_job)
     playback_job = nil
